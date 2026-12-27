@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>محرك العصا</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{height:100dvh;display:flex;flex-direction:column;overflow:hidden;font-family:system-ui,sans-serif;background:#f4f4f5;color:#18181b}
+.bar{display:flex;gap:6px;padding:6px;background:#fff;border-bottom:1px solid #d4d4d8;overflow-x:auto;flex-shrink:0;scrollbar-width:none;align-items:center}
+.bar>*{flex-shrink:0}
+button,select,.lnk{min-height:44px;min-width:44px;padding:0 12px;border:1px solid #d4d4d8;border-radius:6px;background:#fff;color:inherit;font:inherit;font-size:14px;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+button.on{border-color:#2563eb;color:#2563eb;background:#eff6ff}
+button:disabled{opacity:.4}
+#stage{flex:1;min-height:0;position:relative;background:#d4d4d8}
+canvas#c{width:100%;height:100%;display:block;touch-action:none}
+#hint{position:absolute;top:6px;right:6px;left:6px;font-size:12px;color:#3f3f46;pointer-events:none;text-align:center}
+#props{visibility:hidden}#props.show{visibility:visible}
+input[type=color]{width:44px;height:44px;border:1px solid #d4d4d8;border-radius:6px;background:#fff}
+input[type=range]{width:100px}
+label{font-size:13px;display:flex;align-items:center;gap:6px}
+#frames{min-height:88px}
+#frames canvas{width:54px;height:72px;border:2px solid #d4d4d8;background:#fff;border-radius:4px}
+#frames canvas.on{border-color:#2563eb}
+</style>
+</head>
+<body>
+<div class="bar">
+  <a class="lnk" href="index.html">رجوع</a>
+  <button id="mBuild" class="on">بناء</button>
+  <button id="mPose">تحريك</button>
+  <button id="undo">تراجع</button>
+  <button id="fit">ملاءمة</button>
+  <button id="export">تصدير فيديو</button>
+  <button id="clear">مسح الكل</button>
+</div>
+<div class="bar" id="props">
+  <button id="shape">دائرة</button>
+  <label>السمك<input id="width" type="range" min="4" max="40"></label>
+  <input id="color" type="color" aria-label="اللون">
+  <button id="del">حذف المفصل</button>
+</div>
+<div id="stage"><canvas id="c"></canvas><div id="hint"></div></div>
+<div class="bar">
+  <button id="play">تشغيل</button>
+  <button id="add">إطار جديد</button>
+  <button id="rm">حذف الإطار</button>
+  <button id="onion" class="on">قشر البصل</button>
+  <label>السرعة<select id="fps"><option>2</option><option selected>4</option><option>6</option><option>8</option><option>12</option></select></label>
+</div>
+<div class="bar" id="frames"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const W = 720, H = 960, TWEEN = 6, KEY = 'stick-doc';
+const cv = $('c'), ctx = cv.getContext('2d');
+// المفصل 0 هو المركز. كل مفصل آخر = قطعة (طول + زاوية) تخرج من مفصل أب.
+const fresh = () => ({ nodes: [{ id: 0, p: null, len: 0, w: 16, c: '#18181b', circle: false }], frames: [{ x: W / 2, y: H / 2, a: {} }], next: 1, fps: 4 });
+let doc = fresh(), cur = 0, mode = 'build', sel = 0, drag = null, onion = true, playing = false, busy = false;
+let view = { s: 1, x: 0, y: 0 }, history = [];
+const touches = new Map(); let pinch = null, locked = false;
+
+/* ---------- الحساب ---------- */
+function positions(f) {
+  const pos = { 0: { x: f.x, y: f.y } };
+  for (const n of doc.nodes) if (n.id) {
+    const o = pos[n.p], a = f.a[n.id] ?? 0;
+    pos[n.id] = { x: o.x + Math.cos(a) * n.len, y: o.y + Math.sin(a) * n.len };
+  }
+  return pos;
+}
+const descendants = (id) => { const out = new Set([id]); for (const n of doc.nodes) if (out.has(n.p)) out.add(n.id); return out; };
+const shortest = (d) => Math.atan2(Math.sin(d), Math.cos(d));
+function mix(f, g, t) {
+  const a = {};
+  for (const n of doc.nodes) if (n.id) a[n.id] = f.a[n.id] + shortest(g.a[n.id] - f.a[n.id]) * t;
+  return { x: f.x + (g.x - f.x) * t, y: f.y + (g.y - f.y) * t, a };
+}
+
+/* ---------- الرسم ---------- */
+function figure(g, f, tint, alpha = 1) {
+  const pos = positions(f);
+  g.save(); g.globalAlpha = alpha; g.lineCap = 'round';
+  for (const n of doc.nodes) if (n.id) {
+    const a = pos[n.p], b = pos[n.id];
+    g.strokeStyle = g.fillStyle = tint || n.c; g.lineWidth = n.w;
+    g.beginPath();
+    if (n.circle) { g.arc((a.x + b.x) / 2, (a.y + b.y) / 2, n.len / 2, 0, 7); g.lineWidth = Math.max(4, n.w / 2); }
+    else { g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); }
+    g.stroke();
+  }
+  g.restore();
+  return pos;
+}
+function paint(frame, editing) {
+  const d = devicePixelRatio || 1;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  ctx.clearRect(0, 0, cv.clientWidth, cv.clientHeight);
+  ctx.translate(view.x, view.y); ctx.scale(view.s, view.s);
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+  if (editing && onion && mode === 'pose' && cur > 0) figure(ctx, doc.frames[cur - 1], '#dc2626', .25);
+  const pos = figure(ctx, frame);
+  if (!editing) return;
+  for (const n of doc.nodes) {
+    const p = pos[n.id];
+    ctx.beginPath(); ctx.arc(p.x, p.y, (n.id === sel && mode === 'build' ? 11 : 8) / view.s, 0, 7);
+    ctx.fillStyle = n.id === 0 ? '#f97316' : n.id === sel && mode === 'build' ? '#2563eb' : '#ef4444';
+    ctx.fill(); ctx.lineWidth = 2 / view.s; ctx.strokeStyle = '#fff'; ctx.stroke();
+  }
+  if (drag?.type === 'new') {
+    const a = pos[drag.from];
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(drag.x, drag.y);
+    ctx.lineWidth = 6; ctx.strokeStyle = '#2563eb'; ctx.stroke();
+  }
+}
+const draw = () => { if (!playing && !busy) paint(doc.frames[cur], true); };
+
+function thumbs() {
+  const box = $('frames'); box.textContent = '';
+  doc.frames.forEach((f, i) => {
+    const t = document.createElement('canvas'); t.width = 108; t.height = 144;
+    if (i === cur) t.className = 'on';
+    const g = t.getContext('2d'); g.scale(.15, .15); figure(g, f);
+    t.onclick = () => { if (playing || busy) return; cur = i; thumbs(); draw(); };
+    box.appendChild(t);
+  });
+  box.children[cur]?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+}
+function ui() {
+  $('mBuild').classList.toggle('on', mode === 'build');
+  $('mPose').classList.toggle('on', mode === 'pose');
+  $('props').classList.toggle('show', mode === 'build' && sel !== 0);
+  const n = doc.nodes.find((x) => x.id === sel);
+  if (n) { $('width').value = n.w; $('color').value = n.c; $('shape').classList.toggle('on', n.circle); }
+  $('hint').textContent = mode === 'build' ? 'اسحب من أي نقطة لتخرج منها قطعة جديدة. المس نقطة لتحديدها' : 'اسحب النقاط الحمراء للتدوير، والبرتقالية لنقل الشخصية';
+  $('undo').disabled = !history.length;
+}
+function refresh() { ui(); thumbs(); draw(); }
+
+/* ---------- الحفظ والتراجع ---------- */
+function db(write) {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('stick_db', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('s');
+    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const s = r.result.transaction('s', write ? 'readwrite' : 'readonly').objectStore('s');
+      const q = write ? s.put(write, KEY) : s.get(KEY);
+      q.onsuccess = () => res(q.result);
+    };
+  });
+}
+const save = () => db(JSON.stringify(doc));
+const remember = () => { history.push(JSON.stringify({ doc, cur, sel })); if (history.length > 60) history.shift(); };
+
+/* ---------- اللمس ---------- */
+const local = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+const world = (p) => ({ x: (p.x - view.x) / view.s, y: (p.y - view.y) / view.s });
+const two = () => { const [a, b] = [...touches.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+
+cv.onpointerdown = (e) => {
+  if (playing || busy) return;
+  cv.setPointerCapture(e.pointerId);
+  touches.set(e.pointerId, local(e));
+  if (touches.size === 2) {
+    // إصبعان = تكبير وتحريك العرض فقط، وتُلغى أي عملية جارية
+    if (drag?.before) Object.assign(doc.frames[cur], drag.before);
+    drag = null; locked = true;
+    pinch = { ...two(), view: { ...view } };
+    draw(); return;
+  }
+  if (locked) return;
+  const w = world(local(e)), pos = positions(doc.frames[cur]);
+  let hit = null, best = 28 / view.s;
+  for (const n of doc.nodes) { const d = Math.hypot(pos[n.id].x - w.x, pos[n.id].y - w.y); if (d <= best) { best = d; hit = n; } }
+  if (!hit) return; // اللمس في الفراغ لا يغيّر شيئًا
+  sel = hit.id;
+  const start = local(e);
+  if (mode === 'build') drag = { type: 'new', from: hit.id, x: pos[hit.id].x, y: pos[hit.id].y, start, moved: false };
+  else drag = { type: hit.id ? 'turn' : 'move', id: hit.id, off: { x: pos[hit.id].x - w.x, y: pos[hit.id].y - w.y }, before: structuredClone(doc.frames[cur]), start, moved: false };
+  ui(); draw();
+};
+cv.onpointermove = (e) => {
+  if (!touches.has(e.pointerId)) return;
+  touches.set(e.pointerId, local(e));
+  if (pinch && touches.size === 2) {
+    const n = two(), s = Math.max(.2, Math.min(4, pinch.view.s * n.d / pinch.d));
+    view = { s, x: n.x - (pinch.x - pinch.view.x) * s / pinch.view.s, y: n.y - (pinch.y - pinch.view.y) * s / pinch.view.s };
+    draw(); return;
+  }
+  if (!drag) return;
+  const p = local(e);
+  if (!drag.moved && Math.hypot(p.x - drag.start.x, p.y - drag.start.y) < 8) return;
+  if (!drag.moved && drag.type !== 'new') remember();
+  drag.moved = true;
+  const w = world(p), f = doc.frames[cur];
+  if (drag.type === 'new') { drag.x = w.x; drag.y = w.y; }
+  else if (drag.type === 'move') { f.x = w.x + drag.off.x; f.y = w.y + drag.off.y; }
+  else {
+    const n = doc.nodes.find((x) => x.id === drag.id), o = positions(f)[n.p];
+    const delta = shortest(Math.atan2(w.y + drag.off.y - o.y, w.x + drag.off.x - o.x) - f.a[n.id]);
+    for (const id of descendants(n.id)) f.a[id] += delta;
+  }
+  draw();
+};
+cv.onpointerup = cv.onpointercancel = (e) => {
+  touches.delete(e.pointerId);
+  if (touches.size < 2) pinch = null;
+  if (!touches.size) locked = false;
+  if (!drag) return;
+  if (drag.type === 'new' && drag.moved && e.type === 'pointerup') {
+    const o = positions(doc.frames[cur])[drag.from];
+    const len = Math.hypot(drag.x - o.x, drag.y - o.y);
+    if (len > 12) {
+      remember();
+      const id = doc.next++, a = Math.atan2(drag.y - o.y, drag.x - o.x);
+      doc.nodes.push({ id, p: drag.from, len, w: 16, c: '#18181b', circle: false });
+      doc.frames.forEach((f) => { f.a[id] = a; });
+      sel = id;
+    }
+  }
+  drag = null; save(); refresh();
+};
+
+/* ---------- الأزرار ---------- */
+const idle = (fn) => () => { if (!playing && !busy) fn(); };
+const edit = (fn) => idle(() => { remember(); fn(); save(); refresh(); });
+const node = () => doc.nodes.find((x) => x.id === sel);
+$('mBuild').onclick = () => { mode = 'build'; ui(); draw(); };
+$('mPose').onclick = () => { mode = 'pose'; ui(); draw(); };
+$('fit').onclick = () => fitView();
+$('shape').onclick = edit(() => { node().circle = !node().circle; });
+$('width').onchange = () => edit(() => { node().w = +$('width').value; })();
+$('color').onchange = () => edit(() => { node().c = $('color').value; })();
+$('del').onclick = edit(() => {
+  const gone = descendants(sel);
+  doc.nodes = doc.nodes.filter((n) => !gone.has(n.id));
+  doc.frames.forEach((f) => gone.forEach((id) => delete f.a[id]));
+  sel = 0;
+});
+$('add').onclick = edit(() => { doc.frames.splice(cur + 1, 0, structuredClone(doc.frames[cur])); cur++; mode = 'pose'; });
+$('rm').onclick = edit(() => { if (doc.frames.length > 1) { doc.frames.splice(cur, 1); cur = Math.max(0, cur - 1); } });
+$('onion').onclick = () => { onion = !onion; $('onion').classList.toggle('on', onion); draw(); };
+$('fps').onchange = () => { doc.fps = +$('fps').value; save(); };
+$('undo').onclick = idle(() => {
+  if (!history.length) return;
+  ({ doc, cur, sel } = JSON.parse(history.pop())); save(); refresh();
+});
+$('clear').onclick = idle(() => { if (confirm('مسح الشخصية وكل الإطارات؟')) { remember(); doc = fresh(); cur = sel = 0; mode = 'build'; save(); refresh(); } });
+
+/* ---------- التشغيل والتصدير ---------- */
+function animate(g, loop, onFrame, done) {
+  const t0 = performance.now();
+  const tick = (now) => {
+    const steps = doc.frames.length, pos = (now - t0) / 1000 * doc.fps;
+    if (!playing && !busy) return;
+    if (!loop && pos >= steps) return done();
+    const i = Math.floor(pos) % steps;
+    const next = loop ? (i + 1) % steps : Math.min(i + 1, steps - 1);
+    onFrame(mix(doc.frames[i], doc.frames[next], pos % 1), i);
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+$('play').onclick = () => {
+  if (busy) return;
+  playing = !playing;
+  $('play').textContent = playing ? 'إيقاف' : 'تشغيل';
+  if (playing) animate(ctx, true, (f) => paint(f, false)); else draw();
+};
+$('export').onclick = idle(() => {
+  const type = ['video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  if (!type) return alert('هذا الجهاز لا يدعم تسجيل الفيديو');
+  const off = document.createElement('canvas'); off.width = W; off.height = H;
+  const g = off.getContext('2d');
+  const render = (f) => { g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); figure(g, f); };
+  render(doc.frames[0]);
+  const rec = new MediaRecorder(off.captureStream(30), { mimeType: type }), chunks = [];
+  rec.ondataavailable = (e) => chunks.push(e.data);
+  rec.onstop = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(chunks, { type }));
+    a.download = 'animation.' + (type.includes('mp4') ? 'mp4' : 'webm');
+    a.click(); busy = false; $('export').textContent = 'تصدير فيديو'; draw();
+  };
+  busy = true; $('export').textContent = 'جارٍ التصدير';
+  rec.start(); animate(g, false, render, () => rec.stop());
+});
+
+/* ---------- البدء ---------- */
+function fitView() {
+  const d = devicePixelRatio || 1, w = cv.parentElement.clientWidth, h = cv.parentElement.clientHeight;
+  cv.width = w * d; cv.height = h * d;
+  const s = Math.min(w / W, h / H) * .96;
+  view = { s, x: (w - W * s) / 2, y: (h - H * s) / 2 };
+  draw();
+}
+new ResizeObserver(fitView).observe($('stage'));
+db().then((saved) => { if (saved) doc = JSON.parse(saved); $('fps').value = doc.fps; refresh(); });
+</script>
+</body>
+</html>

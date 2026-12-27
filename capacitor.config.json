@@ -1,0 +1,9 @@
+{
+  "appId": "com.boneanimator.app",
+  "appName": "التحريك بالعظام",
+  "webDir": ".",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  }
+}

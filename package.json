@@ -1,0 +1,13 @@
+{
+  "name": "bone-animator",
+  "version": "1.0.0",
+  "description": "تطبيق تحريك ثنائي الأبعاد بالعظام وتشويه الشبكة للهاتف",
+  "private": true,
+  "scripts": {
+    "cap:init": "npx cap init",
+    "cap:sync": "npx cap sync",
+    "cap:android": "npx cap open android",
+    "cap:ios": "npx cap open ios",
+    "serve": "npx --yes serve . -l 4173"
+  }
+}
